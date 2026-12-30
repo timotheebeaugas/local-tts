@@ -1,0 +1,23 @@
+# Environnement virtuel Python
+.venv/
+venv/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Modèles Piper ONNX (téléchargés localement par l'utilisateur)
+*.onnx
+*.onnx.json
+models/
+
+# Raccourcis Windows spécifiques à la machine locale
+*.lnk
+app_icon.ico
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
