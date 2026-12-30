@@ -1167,20 +1167,149 @@ class LecteurTTSApp(ctk.CTk):
         )
 
     def _apply_window_icon(self) -> None:
-        """Applique l'icône personnalisée (et contourne l'icône par défaut de CustomTkinter)."""
-        if not ICON_PATH.is_file():
+        """Applique l'icône personnalisée + les propriétés Win11 d'épinglage barre des tâches."""
+        if sys.platform != "win32":
             return
-        try:
-            self.iconbitmap(str(ICON_PATH))
-            # CustomTkinter réapplique son icône par défaut ~200 ms après l'init sous Windows
-            self.after(250, lambda: self.iconbitmap(str(ICON_PATH)))
-        except Exception:
-            pass
+
+        def _configure_win32_taskbar() -> None:
+            try:
+                if ICON_PATH.is_file():
+                    self.iconbitmap(str(ICON_PATH))
+
+                self.update_idletasks()
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
+                _apply_win32_window_identity(hwnd)
+            except Exception:
+                pass
+
+        _configure_win32_taskbar()
+        # CustomTkinter réapplique son icône par défaut ~200 ms après l'init sous Windows
+        self.after(260, _configure_win32_taskbar)
 
     def _on_close(self) -> None:
         if self.player is not None:
             self.player.stop()
         self.destroy()
+
+
+def _apply_win32_window_identity(hwnd: int) -> None:
+    """
+    Configure l'icône Win32 (WM_SETICON) et les métadonnées AppUserModel (IPropertyStore)
+    sur la fenêtre pour que Windows 11 affiche et épingle la bonne icône + commande.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return
+
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+
+    # 1. Force l'icône 32x32 (barre des tâches / Alt+Tab) et 16x16 (barre de titre) via Win32
+    if ICON_PATH.is_file():
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SendMessageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+
+        hicon_big = user32.LoadImageW(None, str(ICON_PATH), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        hicon_small = user32.LoadImageW(None, str(ICON_PATH), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small)
+
+    # 2. Enregistre AppUserModelID + commande/icône de relance sur le HWND pour l'épinglage Win11
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", GUID), ("pid", ctypes.c_uint32)]
+
+    class PROPVARIANT(ctypes.Structure):
+        _fields_ = [
+            ("vt", ctypes.c_uint16),
+            ("wReserved1", ctypes.c_uint16),
+            ("wReserved2", ctypes.c_uint16),
+            ("wReserved3", ctypes.c_uint16),
+            ("pwszVal", ctypes.c_wchar_p),
+            ("pad", ctypes.c_uint64),
+        ]
+
+    iid_prop_store = GUID(
+        0x886D8EEB, 0x8CF2, 0x4446, (ctypes.c_ubyte * 8)(0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99)
+    )
+    app_user_model_fmtid = GUID(
+        0x9F4C2855, 0x9F79, 0x4B39, (ctypes.c_ubyte * 8)(0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3)
+    )
+
+    shell32.SHGetPropertyStoreForWindow.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+
+    store_ptr = ctypes.c_void_p()
+    hr = shell32.SHGetPropertyStoreForWindow(
+        hwnd, ctypes.byref(iid_prop_store), ctypes.byref(store_ptr)
+    )
+    if hr != 0 or not store_ptr.value:
+        return
+
+    try:
+        vtable = ctypes.cast(store_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        set_value_fn = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.POINTER(PROPERTYKEY),
+            ctypes.POINTER(PROPVARIANT),
+        )(vtable[6])
+        commit_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtable[7])
+        release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
+
+        pythonw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
+        exe_path = pythonw if pythonw.is_file() else Path(sys.executable)
+        script_path = Path(__file__).resolve()
+
+        VT_LPWSTR = 31
+        props = [
+            (5, APP_USER_MODEL_ID),
+            (2, f'"{exe_path}" "{script_path}"'),
+            (4, "Lecteur Vocal"),
+        ]
+        if ICON_PATH.is_file():
+            props.append((3, f"{ICON_PATH},0"))
+
+        for pid, value in props:
+            pkey = PROPERTYKEY(app_user_model_fmtid, pid)
+            pv = PROPVARIANT(vt=VT_LPWSTR, pwszVal=value)
+            set_value_fn(store_ptr, ctypes.byref(pkey), ctypes.byref(pv))
+
+        commit_fn(store_ptr)
+        release_fn(store_ptr)
+    except Exception:
+        pass
 
 
 def main() -> None:

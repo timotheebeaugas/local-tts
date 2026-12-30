@@ -97,23 +97,61 @@ def _render_icon_rgba(size: int) -> np.ndarray:
     return np.clip(rgba, 0, 255).astype(np.uint8)
 
 
+def _encode_bmp_ico_entry(rgba: np.ndarray) -> bytes:
+    """
+    Encode un tableau numpy (H, W, 4) uint8 en DIB 32-bit BGRA (format ICO classique).
+    Compatible à 100 % avec Tkinter iconbitmap et Win32 LoadImageW.
+    """
+    height, width, _ = rgba.shape
+    # BITMAPINFOHEADER (40 octets) — biHeight est doublé (XOR + masque AND)
+    bmi_header = struct.pack(
+        "<IIIHHIIIIII",
+        40,          # biSize
+        width,       # biWidth
+        height * 2,  # biHeight (XOR + AND)
+        1,           # biPlanes
+        32,          # biBitCount (BGRA)
+        0,           # biCompression (BI_RGB)
+        width * height * 4,
+        0,
+        0,
+        0,
+        0,
+    )
+    # Pixels bottom-up en ordre BGRA
+    bgra = rgba[::-1, :, [2, 1, 0, 3]].tobytes()
+    # Masque AND (1 bit/pixel, aligné sur 4 octets par ligne), tout à 0 (l'alpha 32-bit gère la transparence)
+    and_row_bytes = ((width + 31) // 32) * 4
+    and_mask = b"\x00" * (and_row_bytes * height)
+    return bmi_header + bgra + and_mask
+
+
 def generate_ico(output_path: Path) -> None:
-    """Crée un fichier .ico multi-résolutions (16, 32, 48, 64, 256 px)."""
+    """
+    Crée un fichier .ico multi-résolutions standard Windows 11 :
+    DIB 32-bit BGRA pour 16/32/48/64 px + PNG pour 256 px.
+    """
     sizes = [16, 32, 48, 64, 256]
-    png_blobs = [_encode_png_rgba(_render_icon_rgba(sz)) for sz in sizes]
+    blobs: list[bytes] = []
+    for sz in sizes:
+        rgba = _render_icon_rgba(sz)
+        if sz >= 256:
+            blobs.append(_encode_png_rgba(rgba))
+        else:
+            blobs.append(_encode_bmp_ico_entry(rgba))
 
     header = struct.pack("<HHH", 0, 1, len(sizes))
     entries = bytearray()
     offset = 6 + 16 * len(sizes)
 
-    for sz, blob in zip(sizes, png_blobs):
+    for sz, blob in zip(sizes, blobs):
         dim = 0 if sz >= 256 else sz
         entries.extend(
             struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), offset)
         )
         offset += len(blob)
 
-    output_path.write_bytes(header + bytes(entries) + b"".join(png_blobs))
+    output_path.write_bytes(header + bytes(entries) + b"".join(blobs))
 
 
 def find_pythonw() -> Path:
